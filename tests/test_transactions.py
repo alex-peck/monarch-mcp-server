@@ -1,7 +1,10 @@
 """Tests for transaction-related MCP tools."""
 
 import json
+from base64 import b64encode
+
 import pytest
+from gql.transport.exceptions import TransportError
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from monarch_mcp_server.tools.transactions import (
@@ -11,6 +14,7 @@ from monarch_mcp_server.tools.transactions import (
     categorize_transaction,
     get_transactions_needing_review,
     update_transaction_notes,
+    upload_transaction_attachment,
     mark_transaction_reviewed,
     bulk_categorize_transactions,
     bulk_update_transactions,
@@ -239,6 +243,179 @@ class TestUpdateTransactionNotes:
         data = json.loads(result)
         assert data["error"] is True
         assert "API error" in data["message"]
+
+
+class TestUploadTransactionAttachment:
+    @pytest.fixture
+    def upload(self, monkeypatch):
+        from monarch_mcp_server.tools import transactions
+
+        client = AsyncMock()
+        self.signing_response = {
+            "getTransactionAttachmentUploadPresignedPost": {
+                "presignedPost": {
+                    "url": "https://storage.example.com/",
+                    "fields": json.dumps(
+                        {"key": "attachments/abc", "policy": "test-policy"}
+                    ),
+                    "storageProviderId": "attachments/abc",
+                },
+                "errors": None,
+            }
+        }
+        client.gql_call.side_effect = [
+            self.signing_response,
+            {
+                "createTransactionAttachment": {
+                    "attachment": {"id": "attachment_1"},
+                    "errors": None,
+                }
+            },
+        ]
+        get_client = AsyncMock(return_value=client)
+        monkeypatch.setattr(transactions, "get_monarch_client", get_client)
+        session_factory = MagicMock()
+        monkeypatch.setattr(transactions, "ClientSession", session_factory)
+        session = MagicMock()
+        session_factory.return_value.__aenter__.return_value = session
+        post = session.post
+        response = post.return_value.__aenter__.return_value
+        response.status = 204
+        return get_client, client, session_factory, post, response
+
+    async def test_uploads_and_links_without_monarch_credentials(self, upload):
+        _, client, session_factory, post, _ = upload
+        content = b"%PDF-1.7 test"
+        result = json.loads(
+            await upload_transaction_attachment(
+                "txn_1", "Scan(27).PDF", b64encode(content).decode()
+            )
+        )
+
+        assert result == {"transaction_id": "txn_1", "attachment_id": "attachment_1"}
+        signing, creating = client.gql_call.await_args_list
+        assert signing.kwargs["variables"] == {
+            "input": {"transactionId": "txn_1", "extension": "pdf"}
+        }
+        assert set(session_factory.call_args.kwargs) == {"timeout"}
+        assert post.call_args.args == ("https://storage.example.com/",)
+        assert post.call_args.kwargs["allow_redirects"] is False
+        writer = AsyncMock()
+        await post.call_args.kwargs["data"]().write(writer)
+        form = b"".join(args[0] for args, _ in writer.write.await_args_list)
+        assert form.index(b'name="policy"') < form.index(b'name="file"')
+        assert content in form and b"Content-Type: application/pdf" in form
+        assert creating.kwargs["variables"] == {
+            "input": {
+                "extension": "pdf",
+                "transactionId": "txn_1",
+                "filename": "Scan(27)",
+                "storageProvider": "s3",
+                "storageProviderId": "attachments/abc",
+                "sizeBytes": len(content),
+            }
+        }
+
+    @pytest.mark.parametrize(
+        "filename, content_base64, message",
+        [
+            ("../receipt.jpg", "YQ==", "bare filename"),
+            ("receipt.jpg", "data:image/jpeg;base64,YQ==", "standard base64"),
+            ("receipt.jpg", "", "must not be empty"),
+        ],
+    )
+    async def test_invalid_input_does_not_start_upload(
+        self, upload, filename, content_base64, message
+    ):
+        get_client, *_ = upload
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", filename, content_base64)
+        )
+        assert result["error"] is True and message in result["message"]
+        get_client.assert_not_awaited()
+
+    @pytest.mark.parametrize("extra_bytes", [0, 1, 3])
+    async def test_decoded_size_limit(self, upload, extra_bytes):
+        get_client, *_ = upload
+        content = b"a" * (10 * 1024 * 1024 + extra_bytes)
+        result = json.loads(
+            await upload_transaction_attachment(
+                "txn_1", "receipt.jpg", b64encode(content).decode()
+            )
+        )
+        if extra_bytes:
+            assert result["error"] is True and "at most 10 MiB" in result["message"]
+            get_client.assert_not_awaited()
+        else:
+            assert result["attachment_id"] == "attachment_1"
+
+    async def test_reports_failed_step_for_graphql_errors(self, upload):
+        _, client, _, post, _ = upload
+        client.gql_call.side_effect = TransportError("Something went wrong")
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", "receipt.pdf", "YQ==")
+        )
+        assert result["error"] is True
+        assert result["message"].startswith("Failed to request upload URL:")
+        post.assert_not_called()
+
+    async def test_fails_without_linking_when_storage_rejects_upload(self, upload):
+        _, client, _, _, response = upload
+        response.status = 403
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", "receipt.jpg", "YQ==")
+        )
+        assert result["error"] is True
+        assert result["message"] == (
+            "Failed to upload file: Attachment upload failed (HTTP 403)"
+        )
+        assert client.gql_call.await_count == 1
+
+    @pytest.mark.parametrize(
+        "post_info",
+        [
+            {"url": "http://storage.example.com/", "fields": "{}"},
+            {"url": "https://storage.example.com/", "fields": "not json"},
+            {"url": "https://user@storage.example.com/", "fields": '{"k": "v"}'},
+        ],
+    )
+    async def test_rejects_unsafe_or_malformed_upload_info(self, upload, post_info):
+        _, client, _, post, _ = upload
+        client.gql_call.side_effect = [
+            {
+                "getTransactionAttachmentUploadPresignedPost": {
+                    "presignedPost": {**post_info, "storageProviderId": "id"}
+                }
+            }
+        ]
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", "receipt.jpg", "YQ==")
+        )
+        assert result["error"] is True and "invalid" in result["message"]
+        post.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "payload, error_key",
+        [
+            (
+                {"attachment": None, "errors": [{"message": "Attachment limit reached"}]},
+                "errors",
+            ),
+            ({"attachment": None}, "error"),
+        ],
+    )
+    async def test_does_not_report_success_without_a_linked_attachment(
+        self, upload, payload, error_key
+    ):
+        _, client, *_ = upload
+        client.gql_call.side_effect = [
+            self.signing_response,
+            {"createTransactionAttachment": payload},
+        ]
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", "receipt.jpg", "YQ==")
+        )
+        assert error_key in result and "attachment_id" not in result
 
 
 class TestMarkTransactionReviewed:

@@ -3,14 +3,19 @@
 import asyncio
 import json
 import logging
+import mimetypes
 import re
 import unicodedata
+from base64 import b64decode
 from calendar import monthrange
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
+from aiohttp import ClientError, ClientSession, ClientTimeout, FormData
 from gql import gql
+from gql.transport.exceptions import TransportError
 
 from monarch_mcp_server.app import mcp
 from monarch_mcp_server.client import get_monarch_client
@@ -27,6 +32,40 @@ from monarch_mcp_server.helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+
+GET_ATTACHMENT_UPLOAD_POST_MUTATION = gql("""
+mutation Common_GetTransactionAttachmentUploadPresignedPost(
+  $input: GetTransactionAttachmentUploadPresignedPostInput!
+) {
+  getTransactionAttachmentUploadPresignedPost(input: $input) {
+    presignedPost {
+      url
+      fields
+      storageProviderId
+    }
+    errors {
+      message
+    }
+  }
+}
+""")
+
+CREATE_TRANSACTION_ATTACHMENT_MUTATION = gql("""
+mutation Common_CreateTransactionAttachment(
+  $input: CreateTransactionAttachmentInput!
+) {
+  createTransactionAttachment(input: $input) {
+    attachment {
+      id
+    }
+    errors {
+      message
+    }
+  }
+}
+""")
 
 KNOWN_CURRENCY_CODES = {
     "AED",
@@ -880,6 +919,130 @@ async def update_transaction_notes(
         return json_success(result)
     except Exception as e:
         return json_error("update_transaction_notes", e)
+
+
+@mcp.tool()
+async def upload_transaction_attachment(
+    transaction_id: str, filename: str, content_base64: str
+) -> str:
+    """Upload a file and attach it to an existing Monarch transaction.
+
+    Args:
+        transaction_id: ID of the transaction to attach the file to.
+        filename: Filename with extension, not a path (e.g., receipt.jpg).
+        content_base64: Standard RFC 4648 base64, without a data URL or
+            line breaks, encoding a nonempty file of at most 10 MiB.
+
+    Returns:
+        The transaction ID and the ID of the new attachment.
+    """
+    tool = "upload_transaction_attachment"
+    stage = "validate input"
+    try:
+        require_nonblank(transaction_id, "transaction_id")
+        stem, _, extension = filename.rpartition(".")
+        if (
+            not stem.strip()
+            or not extension.strip()
+            or re.search(r"[/\\:\x00-\x1f\x7f]", filename)
+        ):
+            raise ValueError("filename must be a bare filename with an extension")
+        if len(content_base64) > 4 * ((MAX_ATTACHMENT_BYTES + 2) // 3):
+            raise ValueError("attachment must be at most 10 MiB")
+        try:
+            content = b64decode(content_base64, validate=True)
+        except ValueError as exc:
+            raise ValueError("content_base64 must be standard base64") from exc
+        if not content:
+            raise ValueError("attachment must not be empty")
+        if len(content) > MAX_ATTACHMENT_BYTES:
+            raise ValueError("attachment must be at most 10 MiB")
+        extension = extension.lower()
+
+        client = await get_monarch_client()
+        stage = "request upload URL"
+        result = await client.gql_call(
+            operation="Common_GetTransactionAttachmentUploadPresignedPost",
+            graphql_query=GET_ATTACHMENT_UPLOAD_POST_MUTATION,
+            variables={
+                "input": {"transactionId": transaction_id, "extension": extension}
+            },
+        )
+        errors = payload_errors(result, "getTransactionAttachmentUploadPresignedPost")
+        if errors:
+            return json_rejected(tool, {"stage": stage, **errors})
+        payload = result.get("getTransactionAttachmentUploadPresignedPost")
+        post = payload.get("presignedPost") if isinstance(payload, dict) else None
+        if not isinstance(post, dict):
+            raise RuntimeError("Monarch did not return an attachment upload URL")
+        upload_url = post.get("url")
+        fields = post.get("fields")
+        storage_id = post.get("storageProviderId")
+        if isinstance(fields, str):
+            try:
+                fields = json.loads(fields)
+            except json.JSONDecodeError:
+                fields = None
+        destination = urlsplit(upload_url) if isinstance(upload_url, str) else None
+        if (
+            destination is None
+            or destination.scheme != "https"
+            or not destination.hostname
+            or destination.username is not None
+            or not isinstance(fields, dict)
+            or not fields
+            or not all(isinstance(key, str) for key in fields)
+            or not isinstance(storage_id, str)
+            or not storage_id
+        ):
+            raise RuntimeError("Monarch returned invalid attachment upload information")
+
+        stage = "upload file"
+        form = FormData([(key, str(value)) for key, value in fields.items()])
+        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        form.add_field("file", content, filename=filename, content_type=content_type)
+        # Use a separate session so Monarch credentials never reach storage.
+        async with ClientSession(timeout=ClientTimeout(total=60)) as session:
+            async with session.post(
+                upload_url,
+                data=form,
+                allow_redirects=False,
+            ) as response:
+                if not 200 <= response.status < 300:
+                    raise RuntimeError(
+                        f"Attachment upload failed (HTTP {response.status})"
+                    )
+
+        stage = "attach file"
+        result = await client.gql_call(
+            operation="Common_CreateTransactionAttachment",
+            graphql_query=CREATE_TRANSACTION_ATTACHMENT_MUTATION,
+            variables={
+                "input": {
+                    "extension": extension,
+                    "transactionId": transaction_id,
+                    "filename": stem,
+                    "storageProvider": "s3",
+                    "storageProviderId": storage_id,
+                    "sizeBytes": len(content),
+                }
+            },
+        )
+        errors = payload_errors(result, "createTransactionAttachment")
+        if errors:
+            return json_rejected(tool, {"stage": stage, **errors})
+        payload = result.get("createTransactionAttachment")
+        attachment = payload.get("attachment") if isinstance(payload, dict) else None
+        attachment_id = attachment.get("id") if isinstance(attachment, dict) else None
+        if not isinstance(attachment_id, str) or not attachment_id:
+            raise RuntimeError("Monarch did not confirm that the file was attached")
+        return json_success(
+            {"transaction_id": transaction_id, "attachment_id": attachment_id}
+        )
+    except (ClientError, RuntimeError, TransportError, TimeoutError, ValueError) as exc:
+        if stage != "validate input":
+            exc = RuntimeError(f"Failed to {stage}: {format_exception(exc)}")
+        return json_error(tool, exc)
 
 
 @mcp.tool()
