@@ -138,7 +138,6 @@ class TestGateCannotSilentlyMissANewWriteTool:
             "request_accounts_refresh",
             "request_accounts_refresh_and_wait",
             "upload_account_balance_history",
-            "_add_transaction_attachment",
         }
     )
 
@@ -297,8 +296,9 @@ class TestDockerDefault:
         env = self._dockerfile_env()
         assert env.get(read_only.ENV_VAR) == "1"
 
-    def test_write_tools_are_not_exposed_under_the_docker_env(self, tmp_path):
-        """The server started with the image's setting must not list write tools."""
+    def test_session_tools_are_not_exposed_under_the_docker_env(self, tmp_path):
+        """Registration, not just the ENV line: the server started with the
+        image's setting must not list the tools that change the session."""
         import os
 
         env = {**os.environ, read_only.ENV_VAR: self._dockerfile_env()[read_only.ENV_VAR]}
@@ -322,5 +322,4 @@ class TestDockerDefault:
         names = set(result.stdout.strip().split(","))
         assert names, "no tools were listed"
         assert not names & {"monarch_login", "monarch_login_with_token", "monarch_logout"}
-        assert "upload_transaction_attachment" not in names
         assert not names & read_only.MUTATING_TOOLS
