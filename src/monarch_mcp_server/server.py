@@ -40,6 +40,7 @@ from monarch_mcp_server.tools.transactions import (  # noqa: F401
     update_transaction,
     categorize_transaction,
     update_transaction_notes,
+    upload_transaction_attachment,
     mark_transaction_reviewed,
     bulk_categorize_transactions,
     bulk_update_transactions,

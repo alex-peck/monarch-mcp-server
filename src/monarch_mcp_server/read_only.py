@@ -32,6 +32,7 @@ MUTATING_TOOLS: FrozenSet[str] = frozenset(
         "delete_transaction",
         "categorize_transaction",
         "update_transaction_notes",
+        "upload_transaction_attachment",
         "mark_transaction_reviewed",
         "bulk_categorize_transactions",
         "bulk_update_transactions",

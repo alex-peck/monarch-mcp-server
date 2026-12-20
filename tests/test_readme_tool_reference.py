@@ -96,10 +96,9 @@ async def test_approval_list_covers_every_mutating_tool():
         n
         for n in registered
         if n.split("_")[0]
-        in {"create", "update", "delete", "set", "add", "split", "bulk", "mark"}
-        or n in {"upload_account_balance_history", "categorize_transaction",
-                 "review_recurring_stream", "monarch_login", "monarch_logout",
-                 "monarch_login_with_token"}
+        in {"create", "update", "delete", "set", "add", "split", "bulk", "mark", "upload"}
+        or n in {"categorize_transaction", "review_recurring_stream",
+                 "monarch_login", "monarch_logout", "monarch_login_with_token"}
     }
     missing = {n for n in mutating if f"`{n}`" not in section}
     assert not missing, f"mutating tools missing from the approval list: {sorted(missing)}"

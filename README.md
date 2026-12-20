@@ -594,6 +594,7 @@ live tool registry and the functions' signatures, so it does not drift.
 | `update_transaction_notes` | Update the notes/memo for a transaction | `transaction_id`, `notes`, `receipt_url`? |
 | `update_transaction_rule` | Update an existing transaction rule | `rule_id`, `merchant_criteria_operator`?, `merchant_criteria_value`?, `merchant_criteria_values`?, `merchant_criteria`?, `original_statement_operator`?, `original_statement_values`?, `original_statement_criteria`?, `use_original_statement`?, `amount_operator`?, `amount_value`?, `amount_lower`?, `amount_upper`?, `amount_is_expense`?, `set_category_id`?, `set_merchant_name`?, `add_tag_ids`?, `link_goal_id`?, `hide_from_reports`?, `review_status`?, `set_business_entity_id`?, `account_ids`?, `category_ids`?, `clear_category`?, `clear_merchant`?, `clear_tags`?, `clear_goal_link`?, `clear_review_status`?, `clear_business_entity`?, `apply_to_existing`? |
 | `upload_account_balance_history` | Upload corrected balance snapshots for an account | `account_id`, `corrections`, `dry_run`? |
+| `upload_transaction_attachment` | Upload a file and attach it to an existing transaction | `transaction_id`, `filename`, `content_base64` |
 
 ## 📝 Usage Examples
 
@@ -671,6 +672,15 @@ Show me transactions from the last 7 days that need review using get_transaction
 ```
 Categorize these three transactions as "Groceries" using bulk_categorize_transactions
 ```
+
+### Attach a Receipt to a Transaction
+
+Call `upload_transaction_attachment` with the transaction ID, a bare filename
+such as `receipt.jpg`, and the file bytes encoded as standard base64 in
+`content_base64` (no data URL prefix or line breaks). The file must be nonempty
+and at most 10 MiB before encoding. The tool returns `transaction_id` and
+`attachment_id`; unlike `update_transaction_notes`, it creates a real
+attachment. It is unavailable in read-only mode.
 
 ### Tag a Transaction
 ```
@@ -821,7 +831,7 @@ These tools mutate your Monarch data. The list is every registered tool that wri
 
 **Accounts**: `update_account`
 
-**Transactions**: `create_transaction`, `update_transaction`, `delete_transaction`, `categorize_transaction`, `update_transaction_notes`, `mark_transaction_reviewed`, `bulk_categorize_transactions`, `bulk_update_transactions`, `split_transaction`, `set_business_entity`, `upload_account_balance_history`
+**Transactions**: `create_transaction`, `update_transaction`, `delete_transaction`, `categorize_transaction`, `update_transaction_notes`, `upload_transaction_attachment`, `mark_transaction_reviewed`, `bulk_categorize_transactions`, `bulk_update_transactions`, `split_transaction`, `set_business_entity`, `upload_account_balance_history`
 
 **Tags**: `set_transaction_tags`, `add_transaction_tag`, `create_transaction_tag`
 

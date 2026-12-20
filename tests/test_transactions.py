@@ -1,6 +1,8 @@
 """Tests for transaction-related MCP tools."""
 
 import json
+from base64 import b64encode
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -11,6 +13,7 @@ from monarch_mcp_server.tools.transactions import (
     categorize_transaction,
     get_transactions_needing_review,
     update_transaction_notes,
+    upload_transaction_attachment,
     mark_transaction_reviewed,
     bulk_categorize_transactions,
     bulk_update_transactions,
@@ -239,6 +242,138 @@ class TestUpdateTransactionNotes:
         data = json.loads(result)
         assert data["error"] is True
         assert "API error" in data["message"]
+
+
+class TestUploadTransactionAttachment:
+    @pytest.fixture
+    def upload(self, monkeypatch):
+        from monarch_mcp_server.tools import transactions
+
+        client = AsyncMock()
+        client._get_transaction_attachment_upload_info.return_value = {
+            "getTransactionAttachmentUploadInfo": {
+                "info": {
+                    "requestParams": {
+                        "timestamp": 100,
+                        "folder": "test",
+                        "signature": "test-signature",
+                        "api_key": "test-key",
+                        "upload_preset": "test",
+                        "__typename": "UploadParams",
+                    }
+                }
+            }
+        }
+        client._add_transaction_attachment.return_value = {
+            "addTransactionAttachment": {"attachment": {"id": "attachment_1"}}
+        }
+        get_client = AsyncMock(return_value=client)
+        monkeypatch.setattr(transactions, "get_monarch_client", get_client)
+        session_factory = MagicMock()
+        monkeypatch.setattr(transactions, "ClientSession", session_factory)
+        session = MagicMock()
+        session_factory.return_value.__aenter__.return_value = session
+        post = session.post
+        response = post.return_value.__aenter__.return_value
+        response.status = 200
+        response.json = AsyncMock(
+            return_value={"public_id": "asset_1", "format": "jpg", "bytes": 7}
+        )
+        return get_client, client, session_factory, post, response
+
+    async def test_uploads_and_links_without_monarch_credentials(self, upload):
+        _, client, session_factory, post, _ = upload
+        content = b"\xff\xd8\x00test"
+        result = json.loads(
+            await upload_transaction_attachment(
+                "txn_1", "receipt.jpg", b64encode(content).decode()
+            )
+        )
+
+        assert result == {"transaction_id": "txn_1", "attachment_id": "attachment_1"}
+        client._get_transaction_attachment_upload_info.assert_awaited_once_with("txn_1")
+        assert set(session_factory.call_args.kwargs) == {"timeout"}
+        assert post.call_args.args == (
+            "https://api.cloudinary.com/v1_1/monarch-money/image/upload/",
+        )
+        assert post.call_args.kwargs["allow_redirects"] is False
+        writer = AsyncMock()
+        await post.call_args.kwargs["data"]().write(writer)
+        form = b"".join(args[0] for args, _ in writer.write.await_args_list)
+        assert b'filename="receipt.jpg"' in form and content in form
+        assert b'name="signature"' in form and b"test-signature" in form
+        assert b"__typename" not in form
+        client._add_transaction_attachment.assert_awaited_once_with(
+            transaction_id="txn_1",
+            filename="receipt.jpg",
+            public_id="asset_1",
+            extension="jpg",
+            size_bytes=7,
+        )
+
+    @pytest.mark.parametrize(
+        "filename, content_base64, message",
+        [
+            ("../receipt.jpg", "YQ==", "bare filename"),
+            ("receipt.jpg", "data:image/jpeg;base64,YQ==", "standard base64"),
+            ("receipt.jpg", "", "must not be empty"),
+        ],
+    )
+    async def test_invalid_input_does_not_start_upload(
+        self, upload, filename, content_base64, message
+    ):
+        get_client, *_ = upload
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", filename, content_base64)
+        )
+        assert result["error"] is True and message in result["message"]
+        get_client.assert_not_awaited()
+
+    @pytest.mark.parametrize("extra_bytes", [0, 1, 3])
+    async def test_decoded_size_limit(self, upload, extra_bytes):
+        get_client, *_ = upload
+        content = b"a" * (10 * 1024 * 1024 + extra_bytes)
+        result = json.loads(
+            await upload_transaction_attachment(
+                "txn_1", "receipt.jpg", b64encode(content).decode()
+            )
+        )
+        if extra_bytes:
+            assert result["error"] is True and "at most 10 MiB" in result["message"]
+            get_client.assert_not_awaited()
+        else:
+            assert result["attachment_id"] == "attachment_1"
+
+    async def test_fails_without_linking_when_storage_rejects_upload(self, upload):
+        _, client, _, _, response = upload
+        response.status = 413
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", "receipt.jpg", "YQ==")
+        )
+        assert result["error"] is True and "HTTP 413" in result["message"]
+        client._add_transaction_attachment.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "payload, error_key",
+        [
+            (
+                {"attachment": None, "errors": [{"message": "Attachment limit reached"}]},
+                "errors",
+            ),
+            ({"attachment": None}, "error"),
+        ],
+    )
+    async def test_does_not_report_success_without_a_linked_attachment(
+        self, upload, payload, error_key
+    ):
+        _, client, *_ = upload
+        client._add_transaction_attachment.return_value = {
+            "addTransactionAttachment": payload
+        }
+        result = json.loads(
+            await upload_transaction_attachment("txn_1", "receipt.jpg", "YQ==")
+        )
+        assert error_key in result and "attachment_id" not in result
 
 
 class TestMarkTransactionReviewed:
