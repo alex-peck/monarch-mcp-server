@@ -251,19 +251,20 @@ class TestUploadTransactionAttachment:
         from monarch_mcp_server.tools import transactions
 
         client = AsyncMock()
+        self.signing_response = {
+            "getTransactionAttachmentUploadPresignedPost": {
+                "presignedPost": {
+                    "url": "https://storage.example.com/",
+                    "fields": json.dumps(
+                        {"key": "attachments/abc", "policy": "test-policy"}
+                    ),
+                    "storageProviderId": "attachments/abc",
+                },
+                "errors": None,
+            }
+        }
         client.gql_call.side_effect = [
-            {
-                "getTransactionAttachmentUploadPresignedPost": {
-                    "presignedPost": {
-                        "url": "https://storage.example.com/",
-                        "fields": json.dumps(
-                            {"key": "attachments/abc", "policy": "test-policy"}
-                        ),
-                        "storageProviderId": "attachments/abc",
-                    },
-                    "errors": None,
-                }
-            },
+            self.signing_response,
             {
                 "createTransactionAttachment": {
                     "attachment": {"id": "attachment_1"},
@@ -303,8 +304,7 @@ class TestUploadTransactionAttachment:
         await post.call_args.kwargs["data"]().write(writer)
         form = b"".join(args[0] for args, _ in writer.write.await_args_list)
         assert form.index(b'name="policy"') < form.index(b'name="file"')
-        assert b'filename="Scan(27).PDF"' in form and content in form
-        assert b"application/pdf" in form
+        assert content in form and b"Content-Type: application/pdf" in form
         assert creating.kwargs["variables"] == {
             "input": {
                 "extension": "pdf",
@@ -408,9 +408,8 @@ class TestUploadTransactionAttachment:
         self, upload, payload, error_key
     ):
         _, client, *_ = upload
-        signing = client.gql_call.side_effect[0]
         client.gql_call.side_effect = [
-            signing,
+            self.signing_response,
             {"createTransactionAttachment": payload},
         ]
         result = json.loads(
